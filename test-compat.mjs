@@ -148,6 +148,38 @@ test("account probes share in-flight work, cache failures, time out and clean wo
   }
 })
 
+test("named accounts replace the signed-in default so a missing token cannot stall usage", async () => {
+  const originalSpawn = childProcess.spawn
+  const previousRoot = process.env.AGY_BRIDGE_ACCOUNTS_DIR
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "agy-named-accounts-"))
+  const probed = []
+  try {
+    fs.mkdirSync(path.join(root, "work", "antigravity-cli"), { recursive: true })
+    fs.writeFileSync(path.join(root, "work", "antigravity-cli", "antigravity-oauth-token"), "{}")
+    // Only the default profile has no token here. agy answers that with an
+    // interactive login that blocks for 60s, so it must never be queried.
+    process.env.AGY_BRIDGE_ACCOUNTS_DIR = root
+    childProcess.spawn = (file, args) => {
+      probed.push(args[0])
+      const child = new EventEmitter()
+      child.stdout = new PassThrough()
+      child.stderr = new PassThrough()
+      queueMicrotask(() => child.emit("close", 0))
+      return child
+    }
+    syncBuiltinESMExports()
+    const accounts = await getAccounts("fixture-agy", { refresh: true })
+    assert.deepEqual(accounts.map(account => account.name), ["work"])
+    assert.ok(probed.every(arg => arg.startsWith("--gemini_dir=")), "the default profile is never probed")
+  } finally {
+    childProcess.spawn = originalSpawn
+    syncBuiltinESMExports()
+    fs.rmSync(root, { recursive: true, force: true })
+    if (previousRoot === undefined) delete process.env.AGY_BRIDGE_ACCOUNTS_DIR
+    else process.env.AGY_BRIDGE_ACCOUNTS_DIR = previousRoot
+  }
+})
+
 test("process capacity and detached grace use defaults for invalid overrides", () => {
   const previous = { ...process.env }
   try {

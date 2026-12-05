@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.6.6
+
+- Read quota from the accounts that can sign in. `getAccounts` always prepended the default profile, so a machine whose named accounts had replaced a signed-in default kept querying a token path that no longer existed; agy answered with an interactive login and blocked for 60s, past both the usage reader's 18s ceiling and Magpie's 20s bound, and every refresh then failed with a timeout even though the named accounts answered in about 6s. Named accounts now replace the default profile, and it is kept only when no named account is usable — a list that went empty would have delisted every model of the provider.
+
 ## 0.6.5
 
 - Stop a spent vendor allowance from being answered as the reply. agy reports "Individual quota reached … Resets in 1h40m57s." as an ordinary message chunk and ends the turn cleanly, with nothing in its log, so the turn was returned 200 with the notice as its only text and a host had nothing to fall back on: a group stayed on the model it had spent instead of moving to the next one. The notice is now held rather than shown, and fails the turn as the quota refusal it is (429, with the reset time agy named), so the next model of the group answers.

@@ -312,7 +312,8 @@ async function probeOfferedModels(agyPath, account) {
 // Named accounts live in AGY_BRIDGE_ACCOUNTS_DIR (default
 // ~/.config/magpie-agy-bridge/accounts/<name>/) as full Gemini dirs. Each needs
 // a file-based token and an agy new enough to accept --gemini_dir; both are
-// probed once per agy and cached. The default account always remains available.
+// probed once per agy and cached. A machine with named accounts has no
+// signed-in default, so they replace it rather than accompany it.
 let accountsCache = null
 
 async function getAccounts(agy, { refresh = false } = {}) {
@@ -321,7 +322,13 @@ async function getAccounts(agy, { refresh = false } = {}) {
   // WSL uses only the selected distro's default account. Never inspect host profiles.
   if (wslDistro()) return accountsCache = [DEFAULT_ACCOUNT]
   const accounts = listAccounts()
-  const usable = [DEFAULT_ACCOUNT]
+  // A machine that has named accounts has no signed-in default: its token file
+  // is gone, so agy falls back to an interactive login and blocks for 60s.
+  // That is longer than the usage reader's 18s ceiling and Magpie's 20s bound,
+  // so including the default account failed every quota refresh even though the
+  // named accounts answered in ~6s. Named accounts replace it; the default is
+  // the no-named-account path, not an extra account.
+  const usable = []
   await Promise.all(accounts.slice(1).map(async account => {
     if (!agy) return
     const probe = await execOnce(agy, [`--gemini_dir=${account.dir}`, "--version"], {
@@ -330,6 +337,9 @@ async function getAccounts(agy, { refresh = false } = {}) {
     })
     if (!probe.err && probe.code === 0) usable.push(account)
   }))
+  // Unusable named accounts (agy too old for --gemini_dir) must not leave the
+  // provider with an empty account list, which would list no models at all.
+  if (!usable.length) usable.push(DEFAULT_ACCOUNT)
   accountsCache = usable
   return usable
 }
