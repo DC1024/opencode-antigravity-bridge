@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.6.8
+
+- Retry chat session startup up to twice when ACP provides no model catalog and explicitly rejects the requested model as unknown. Stop each failed process before starting another and send the prompt only after model selection succeeds. Older CLI versions that can select a model from a mode-only session continue on the first attempt.
+
 ## 0.6.7
 
 - Share model catalogs across plugin hosts. Ordinary relists reuse the catalog for the current CLI and named accounts regardless of age. First discovery, CLI or account changes, and explicit refresh still probe models. Retain the last known models when discovery temporarily fails.

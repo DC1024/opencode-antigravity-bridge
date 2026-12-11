@@ -7,7 +7,7 @@ import { test } from "node:test"
 
 const pluginURL = new URL("./index.mjs", import.meta.url).href
 
-test("model catalog is shared by concurrent and replacement plugin hosts", async t => {
+function fixture(t) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "agy-discovery-"))
   t.after(() => fs.rmSync(root, { recursive: true, force: true }))
   const log = path.join(root, "calls.log")
@@ -30,6 +30,10 @@ if (name === "models") {
 }
 if (name === "acp") {
   if (process.env.FAKE_AGY_ACP_FAIL) process.exit(1)
+  const catalogFailures = process.env.FAKE_AGY_CATALOG_FAILURES
+  const testChat = args.includes("--agent") && catalogFailures !== undefined
+  const rejected = testChat && fs.readFileSync(process.env.FAKE_AGY_LOG, "utf8")
+    .split("\n").filter(call => call === "set_model:unknown").length < Number(catalogFailures)
   readline.createInterface({ input: process.stdin }).on("line", line => {
     const { id, method } = JSON.parse(line)
     const send = message => console.log(JSON.stringify({ jsonrpc: "2.0", ...message }))
@@ -37,6 +41,16 @@ if (name === "acp") {
     if (method === "initialize") result = { agentInfo: { version: "1.5.20" } }
     if (method === "session/new") result = {
       sessionId: "test", models: { availableModels: [{ modelId: "gemini-test-high", name: "Gemini Test (High)" }, { modelId: "claude-test", name: "Claude Test" }] },
+    }
+    if (testChat && method === "session/new" && !process.env.FAKE_AGY_ADVERTISE_MODELS && (rejected || catalogFailures === "0")) {
+      result = { sessionId: "test", modes: { currentModeId: "agent" } }
+    }
+    if (testChat && method === "session/set_model") {
+      fs.appendFileSync(process.env.FAKE_AGY_LOG, (rejected ? "set_model:unknown" : "set_model:ok") + "\n")
+      if (rejected) {
+        send({ id, error: { code: -32602, message: "Unknown model ID" } })
+        return
+      }
     }
     if (method === "session/prompt") {
       const dir = args.find(arg => arg.startsWith("--gemini_dir="))
@@ -64,7 +78,8 @@ if (name === "acp") {
     ...process.env, AGY_PATH: launcher, AGY_BRIDGE_ACCOUNTS_DIR: accounts,
     AGY_BRIDGE_WSL_DISTRO: "", AGY_BRIDGE_STATE_FILE: path.join(root, "sessions.json"), FAKE_AGY_LOG: log,
   }
-  function host({ refresh = false, fail = false, acpFail = false, oldCli = false, window, stateFile, requestModel, clockOffset = 0 } = {}) {
+  function host({ refresh = false, fail = false, acpFail = false, oldCli = false, window, stateFile, requestModel,
+    clockOffset = 0, catalogFailures, advertiseModels = false } = {}) {
     const code = `import { AntigravityBridgePlugin } from ${JSON.stringify(pluginURL)};
       const now = Date.now;
       Date.now = () => now() + ${clockOffset};
@@ -75,7 +90,7 @@ if (name === "acp") {
       if (requestModel) {
         const { fetch } = await plugin.auth.loader();
         const response = await fetch("agy://local/messages", {
-          method: "POST", signal: AbortSignal.timeout(8000),
+          method: "POST", signal: AbortSignal.timeout(20_000),
           body: JSON.stringify({ model: requestModel, stream: false, messages: [{ role: "user", content: "route test" }] }),
         });
         result = { status: response.status, body: await response.json() };
@@ -85,7 +100,8 @@ if (name === "acp") {
       const child = spawn(process.execPath, ["--input-type=module", "-e", code], {
         env: { ...env, AGY_BRIDGE_CONTEXT_WINDOW: window ?? "", FAKE_AGY_FAIL: fail ? "1" : "",
           FAKE_AGY_ACP_FAIL: acpFail ? "1" : "", FAKE_AGY_OLD_CLI: oldCli ? "1" : "",
-          AGY_BRIDGE_STATE_FILE: stateFile ?? env.AGY_BRIDGE_STATE_FILE },
+          AGY_BRIDGE_STATE_FILE: stateFile ?? env.AGY_BRIDGE_STATE_FILE,
+          FAKE_AGY_CATALOG_FAILURES: catalogFailures?.toString(), FAKE_AGY_ADVERTISE_MODELS: advertiseModels ? "1" : "" },
         stdio: ["ignore", "pipe", "pipe"],
       })
       let stdout = "", stderr = ""
@@ -99,6 +115,11 @@ if (name === "acp") {
     })
   }
   const calls = () => fs.readFileSync(log, "utf8").trim().split("\n")
+  return { root, log, launcher, accounts, addAccount, host, calls }
+}
+
+test("model catalog is shared by concurrent and replacement plugin hosts", async t => {
+  const { root, log, launcher, accounts, addAccount, host, calls } = fixture(t)
   const [first, concurrent] = await Promise.all([host(), host()])
   assert.deepEqual(concurrent, first)
   assert.deepEqual(Object.keys(first).sort(), ["work/claude-test", "work/gemini-test"])
@@ -150,4 +171,39 @@ if (name === "acp") {
   const legacy = await host({ oldCli: true, stateFile: path.join(root, "legacy", "sessions.json") })
   assert.deepEqual(Object.keys(legacy).sort(), ["claude-test", "gemini-test"])
   assert.deepEqual(calls().slice(beforeOldCli), ["models", "models", "acp"])
+})
+
+async function catalogChat(t, catalogFailures, advertiseModels = false) {
+  const { accounts, host, calls } = fixture(t)
+  await host()
+  const beforeChat = calls().length
+  const response = await host({ requestModel: "antigravity-bridge/work/gemini-test", catalogFailures, advertiseModels })
+  return { ...response, calls: calls().slice(beforeChat), prompt: `prompt:--gemini_dir=${path.join(accounts, "work")}` }
+}
+
+test("retries a missing catalog before sending the chat prompt once", async t => {
+  const response = await catalogChat(t, 2)
+  assert.equal(response.status, 200, JSON.stringify(response.body))
+  assert.ok(response.body.content.some(part => part.text === "routed"))
+  assert.deepEqual(response.calls, ["models", "acp", "set_model:unknown", "acp", "set_model:unknown", "acp", "set_model:ok", response.prompt])
+})
+
+test("returns the model error after three failed starts and sends no prompt", async t => {
+  const response = await catalogChat(t, 3)
+  assert.equal(response.status, 400)
+  assert.match(response.body.error.message, /Unknown model ID/)
+  assert.deepEqual(response.calls, ["models", "acp", "set_model:unknown", "acp", "set_model:unknown", "acp", "set_model:unknown"])
+})
+
+test("accepts legacy mode-only sessions that can still select a model", async t => {
+  const response = await catalogChat(t, 0)
+  assert.equal(response.status, 200, JSON.stringify(response.body))
+  assert.deepEqual(response.calls, ["models", "acp", "set_model:ok", response.prompt])
+})
+
+test("returns a model rejection without restarting a session that advertised models", async t => {
+  const response = await catalogChat(t, 3, true)
+  assert.equal(response.status, 400)
+  assert.match(response.body.error.message, /Unknown model ID/)
+  assert.deepEqual(response.calls, ["models", "acp", "set_model:unknown"])
 })

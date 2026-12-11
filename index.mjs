@@ -6,6 +6,7 @@ import fs from "node:fs"
 import net from "node:net"
 import os from "node:os"
 import path from "node:path"
+import { setTimeout as delay } from "node:timers/promises"
 import { fileURLToPath } from "node:url"
 import { createUsageReader } from "./usage.mjs"
 import { accountsRootDir, DEFAULT_ACCOUNT, invalidateAccounts, listAccounts, splitModelAccount } from "./accounts.mjs"
@@ -1444,7 +1445,19 @@ class Proc {
     // A resumed session reports the account default; always apply the selection.
     this.currentModel = session?.models?.currentModelId ?? null
     this.configOptions = Array.isArray(session?.configOptions) ? session.configOptions : []
-    if (this.model) await this.#setModel(this.model, this.selection, this.resumed)
+    if (this.model) {
+      try {
+        await this.#setModel(this.model, this.selection, this.resumed)
+      } catch (error) {
+        // Older CLI versions can select a model even when session/new only lists modes.
+        const modelOptions = configSelect(this.configOptions, "model")
+        if (!this.resumed && !session.models?.availableModels?.length && !selectValues(modelOptions?.options).length &&
+            /\bunknown model id\b/i.test(error.cause?.acpError?.message ?? "")) {
+          error.emptyModelCatalog = true
+        }
+        throw error
+      }
+    }
     if (this.tools.length) await this.#waitForToolList(this.toolsVersion)
   }
 
@@ -1490,7 +1503,7 @@ class Proc {
         await this.conn.request("session/set_model", { sessionId: this.sessionId, modelId: model }, 30_000)
       }
     } catch (error) {
-      const wrapped = new Error(`agy bridge: model ${model} is unavailable to this agy account: ${error.message}`)
+      const wrapped = new Error(`agy bridge: model ${model} is unavailable to this agy account: ${error.message}`, { cause: error })
       wrapped.statusCode = 400
       throw wrapped
     }
@@ -2880,23 +2893,29 @@ async function acquireProcLocked(agyPath, convKey, opts, isFreshConversation, fo
     await existing.stop().catch(() => {})
   }
   const limit = maxProcs()
-  while (allProcs.size >= limit) {
-    if (!(await evictLRU())) {
-      throw new BusyError(`agy bridge: ${limit} agy processes are running and all have unfinished responses`)
+  const retryDelays = [800, 1600]
+  for (let attempt = 0; ; attempt++) {
+    while (allProcs.size >= limit) {
+      if (!(await evictLRU())) {
+        throw new BusyError(`agy bridge: ${limit} agy processes are running and all have unfinished responses`)
+      }
     }
+    if (opts.signal?.aborted) throw opts.signal.reason
+    const resume = forceNew || isFreshConversation ? null : reserveParked(convKey, opts)
+    const proc = new Proc(agyPath, convKey, { ...opts, resume })
+    try {
+      await proc.start()
+    } catch (error) {
+      restoreParked(resume)
+      await proc.stop().catch(() => {})
+      if (!error.emptyModelCatalog || attempt >= retryDelays.length) throw error
+      await delay(retryDelays[attempt], undefined, { signal: opts.signal })
+      continue
+    }
+    commitParked(resume)
+    pool.set(convKey, proc)
+    return { proc, history: opts.history }
   }
-  const resume = forceNew || isFreshConversation ? null : reserveParked(convKey, opts)
-  const proc = new Proc(agyPath, convKey, { ...opts, resume })
-  try {
-    await proc.start()
-  } catch (error) {
-    restoreParked(resume)
-    await proc.stop().catch(() => {})
-    throw error
-  }
-  commitParked(resume)
-  pool.set(convKey, proc)
-  return { proc, history: opts.history }
 }
 
 // Bounded, content-free events: never log prompts, arguments, results or tool IDs.
@@ -5485,7 +5504,7 @@ export const AntigravityBridgePlugin = async () => {
                 }
               }
               const acquireOpts = { model, selection, tools, workDir, instructions, history: trailing.history,
-                messages: body.messages, layout, nonstream: body.stream === false,
+                messages: body.messages, layout, nonstream: body.stream === false, signal: init.signal,
                 account: account.name, geminiDir: account.dir, userId: body.metadata?.user_id || "",
                 validateReplay: () => validateAcpPromptBudget(
                   renderReplayPromptParts(body, callerWorkDir, true, instructions), instructions, body) }
