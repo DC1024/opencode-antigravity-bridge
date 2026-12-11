@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.6.7
+
+- Share model catalogs across plugin hosts. Ordinary relists reuse the catalog for the current CLI and named accounts regardless of age. First discovery, CLI or account changes, and explicit refresh still probe models. Retain the last known models when discovery temporarily fails.
+- Verify named profile support with `agy models` during model discovery. This removes the separate `agy --version` process and preserves account-prefixed model IDs and ACP model discovery.
+
 ## 0.6.6
 
 - Read quota from the accounts that can sign in. `getAccounts` always prepended the default profile, so a machine whose named accounts had replaced a signed-in default kept querying a token path that no longer existed; agy answered with an interactive login and blocked for 60s, past both the usage reader's 18s ceiling and Magpie's 20s bound, and every refresh then failed with a timeout even though the named accounts answered in about 6s. Named accounts now replace the default profile, and it is kept only when no named account is usable — a list that went empty would have delisted every model of the provider.

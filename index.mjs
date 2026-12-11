@@ -8,7 +8,7 @@ import os from "node:os"
 import path from "node:path"
 import { fileURLToPath } from "node:url"
 import { createUsageReader } from "./usage.mjs"
-import { DEFAULT_ACCOUNT, invalidateAccounts, listAccounts, splitModelAccount } from "./accounts.mjs"
+import { accountsRootDir, DEFAULT_ACCOUNT, invalidateAccounts, listAccounts, splitModelAccount } from "./accounts.mjs"
 import { importAccounts, ImportError, readManifest, validateAccountName } from "./accounts-import.mjs"
 import { createAccountLoginMethod } from "./accounts-login.mjs"
 import { ACCOUNT_ACTIONS, ACCOUNT_NAME_PROMPT } from "./account-ui.mjs"
@@ -238,7 +238,11 @@ async function listAgyModels(agyPath, extraArgs = []) {
     env: accountEnv(process.env, geminiDir),
   })
   if (wslDistro() && (err || code !== 0 || !stdout.trim())) throw new Error(`WSL agy models failed: ${err?.message || stderr?.trim() || "empty model response"}. Check wsl.exe, the configured distro and AGY_PATH; run agy in that same distro to sign in.`)
-  if (err || code !== 0) return FALLBACK_MODELS
+  if (err || code !== 0) {
+    const profileError = /(?:(?:unknown|unrecognized|unexpected|unsupported|invalid|no such)\s+(?:option|flag|argument)|flag provided but not defined)[^\r\n]*gemini_dir/i
+    const unsupportedProfile = !!geminiDir && profileError.test(`${stderr}\n${stdout}`)
+    return { models: FALLBACK_MODELS, unsupportedProfile }
+  }
   const out = []
   for (const raw of stdout.split("\n")) {
     const line = raw.trim()
@@ -251,7 +255,7 @@ async function listAgyModels(agyPath, extraArgs = []) {
     out.push({ id, name, effort })
   }
   if (wslDistro() && !out.length) throw new Error("WSL agy returned no models. Run agy in the configured distro to sign in.")
-  return out.length ? out : FALLBACK_MODELS
+  return { models: out.length ? out : FALLBACK_MODELS }
 }
 
 const EFFORT_ORDER = ["minimal", "low", "medium", "high", "xhigh", "max"]
@@ -264,49 +268,39 @@ const ACP_PROBE_CLIENT = "zed"
 // catalog lists beyond Gemini looked gone to the host.
 const PROBE_WAIT_MS = 6000
 const catalogCache = new Map()
-const offeredProbes = new Map()
 
 async function probeOfferedModels(agyPath, account) {
-  const key = `${wslDistro() || "native"}|${agyPath}|${account.key}`
-  const cached = offeredProbes.get(key)
-  if (cached && (cached.promise || Date.now() - cached.at < 60_000)) return cached.promise || cached.models
-  const entry = { at: Date.now(), models: null, promise: null }
-  entry.promise = (async () => {
-    let workspace, child, conn
-    try {
-      workspace = await fs.promises.mkdtemp(path.join(os.tmpdir(), "agy-model-probe-"))
-      const args = ["acp", ...(account.dir ? [`--gemini_dir=${account.dir}`] : [])]
-      child = spawnAgy(agyPath, args, { cwd: workspace, stdio: ["pipe", "pipe", "pipe"], windowsHide: true, detached: process.platform !== "win32",
-        env: { ...accountEnv({ ...process.env }, account.dir), AGY_CLI_DISABLE_AUTO_UPDATE: "true" } })
-      child.stderr?.resume()
-      child.stdin?.on("error", () => {})
-      child.on("error", error => conn?.close(error))
-      child.on("close", () => conn?.close(new Error("agy model probe exited")))
-      conn = new AcpConnection(child, { onNotification: () => {}, onRequest: async () => { throw Object.assign(new Error("not supported"), { code: -32601 }) }, onProtocolError: error => conn.close(error) })
-      // agy only lists the Claude and GPT-OSS models of a client it knows as
-      // "zed" (HANDOFF.md); under any other name it lists Gemini's alone. The
-      // probe asks as zed for that reason, whatever the bridge calls itself.
-      const init = await conn.request("initialize", { protocolVersion: 1, clientInfo: { name: ACP_PROBE_CLIENT, version: PACKAGE_METADATA.version }, clientCapabilities: { fs: { readTextFile: false, writeTextFile: false }, terminal: false } }, 5000)
-      if (agyTooOld(init?.agentInfo?.version)) return null
-      const session = await conn.request("session/new", { cwd: wslPath(workspace, wslDistro()), mcpServers: [] }, 5000)
-      const canClose = init?.agentCapabilities?.sessionCapabilities?.close ?? init?.agentCapabilities?.session_capabilities?.close
-      if (session?.sessionId && canClose) await conn.request("session/close", { sessionId: session.sessionId }, 1000).catch(() => {})
-      const options = configSelect(Array.isArray(session?.configOptions) ? session.configOptions : [], "model")
-      const models = [...selectValues(options?.options).map(x => ({ id: x.value, name: x.name || x.value })),
-        ...(session?.models?.availableModels || []).map(x => ({ id: x.modelId || x.id, name: x.name }))].filter(x => typeof x.id === "string" && x.id)
-      return models.length ? models : null
-    } catch { return null } finally {
-      conn?.close(new Error("model probe complete"))
-      try { child?.stdin?.end() } catch {}
-      if (child?.pid) {
-        if (process.platform === "win32") await execOnce("taskkill", ["/T", "/F", "/PID", String(child.pid)], { timeoutMs: 3000 }).catch(() => {})
-        else try { process.kill(-child.pid, "SIGTERM") } catch { try { child.kill("SIGTERM") } catch {} }
-      }
-      if (workspace) await fs.promises.rm(workspace, { recursive: true, force: true }).catch(() => {})
+  let workspace, child, conn
+  try {
+    workspace = await fs.promises.mkdtemp(path.join(os.tmpdir(), "agy-model-probe-"))
+    const args = ["acp", ...(account.dir ? [`--gemini_dir=${account.dir}`] : [])]
+    child = spawnAgy(agyPath, args, { cwd: workspace, stdio: ["pipe", "pipe", "pipe"], windowsHide: true, detached: process.platform !== "win32",
+      env: { ...accountEnv({ ...process.env }, account.dir), AGY_CLI_DISABLE_AUTO_UPDATE: "true" } })
+    child.stderr?.resume()
+    child.stdin?.on("error", () => {})
+    child.on("error", error => conn?.close(error))
+    child.on("close", () => conn?.close(new Error("agy model probe exited")))
+    conn = new AcpConnection(child, { onNotification: () => {}, onRequest: async () => { throw Object.assign(new Error("not supported"), { code: -32601 }) }, onProtocolError: error => conn.close(error) })
+    // agy only lists the Claude and GPT-OSS models of a client it knows as
+    // "zed" (HANDOFF.md); under any other name it lists Gemini's alone. The
+    // probe asks as zed for that reason, whatever the bridge calls itself.
+    const init = await conn.request("initialize", { protocolVersion: 1, clientInfo: { name: ACP_PROBE_CLIENT, version: PACKAGE_METADATA.version }, clientCapabilities: { fs: { readTextFile: false, writeTextFile: false }, terminal: false } }, 5000)
+    if (agyTooOld(init?.agentInfo?.version)) return []
+    const session = await conn.request("session/new", { cwd: wslPath(workspace, wslDistro()), mcpServers: [] }, 5000)
+    const canClose = init?.agentCapabilities?.sessionCapabilities?.close ?? init?.agentCapabilities?.session_capabilities?.close
+    if (session?.sessionId && canClose) await conn.request("session/close", { sessionId: session.sessionId }, 1000).catch(() => {})
+    const options = configSelect(Array.isArray(session?.configOptions) ? session.configOptions : [], "model")
+    return [...selectValues(options?.options).map(x => ({ id: x.value, name: x.name || x.value })),
+      ...(session?.models?.availableModels || []).map(x => ({ id: x.modelId || x.id, name: x.name }))].filter(x => typeof x.id === "string" && x.id)
+  } catch { return null } finally {
+    conn?.close(new Error("model probe complete"))
+    try { child?.stdin?.end() } catch {}
+    if (child?.pid) {
+      if (process.platform === "win32") await execOnce("taskkill", ["/T", "/F", "/PID", String(child.pid)], { timeoutMs: 3000 }).catch(() => {})
+      else try { process.kill(-child.pid, "SIGTERM") } catch { try { child.kill("SIGTERM") } catch {} }
     }
-  })().then(models => { entry.models = models; return models }).finally(() => { entry.promise = null })
-  offeredProbes.set(key, entry)
-  return entry.promise
+    if (workspace) await fs.promises.rm(workspace, { recursive: true, force: true }).catch(() => {})
+  }
 }
 
 // Named accounts live in AGY_BRIDGE_ACCOUNTS_DIR (default
@@ -316,27 +310,26 @@ async function probeOfferedModels(agyPath, account) {
 // signed-in default, so they replace it rather than accompany it.
 let accountsCache = null
 
-async function getAccounts(agy, { refresh = false } = {}) {
-  if (accountsCache && !refresh) return accountsCache
-  invalidateAccounts()
+async function getAccounts(agy) {
+  if (accountsCache) return accountsCache
   // WSL uses only the selected distro's default account. Never inspect host profiles.
   if (wslDistro()) return accountsCache = [DEFAULT_ACCOUNT]
-  const accounts = listAccounts()
+  const named = listAccounts(process.env, { refresh: true }).slice(1)
   // A machine that has named accounts has no signed-in default: its token file
   // is gone, so agy falls back to an interactive login and blocks for 60s.
   // That is longer than the usage reader's 18s ceiling and Magpie's 20s bound,
   // so including the default account failed every quota refresh even though the
   // named accounts answered in ~6s. Named accounts replace it; the default is
   // the no-named-account path, not an extra account.
-  const usable = []
-  await Promise.all(accounts.slice(1).map(async account => {
-    if (!agy) return
+  const supported = await Promise.all(named.map(async account => {
+    if (!agy) return false
     const probe = await execOnce(agy, [`--gemini_dir=${account.dir}`, "--version"], {
       timeoutMs: 3_000,
       env: accountEnv(process.env, account.dir),
     })
-    if (!probe.err && probe.code === 0) usable.push(account)
+    return !probe.err && probe.code === 0
   }))
+  const usable = named.filter((_, index) => supported[index])
   // Unusable named accounts (agy too old for --gemini_dir) must not leave the
   // provider with an empty account list, which would list no models at all.
   if (!usable.length) usable.push(DEFAULT_ACCOUNT)
@@ -398,9 +391,127 @@ async function loadModelCatalog(agyPath, refresh = false, account = DEFAULT_ACCO
   const key = `${agyPath}|${account.key}`
   if (!refresh && catalogCache.has(key)) return catalogCache.get(key)
   const extraArgs = account.dir ? [`--gemini_dir=${account.dir}`] : []
-  const catalog = buildModelCatalog(await listAgyModels(agyPath, extraArgs))
-  catalogCache.set(key, catalog)
+  const { models, unsupportedProfile } = await listAgyModels(agyPath, extraArgs)
+  const catalog = { ...buildModelCatalog(models), fallback: models === FALLBACK_MODELS, unsupportedProfile }
+  if (!catalog.fallback) catalogCache.set(key, catalog)
   return catalog
+}
+
+const MODEL_DISCOVERY_LEASE_MS = 35_000
+
+function readModelDiscovery(file, profile) {
+  try {
+    const data = JSON.parse(fs.readFileSync(file, "utf8"))
+    if (data?.version !== 1) return {}
+    // Configurations share a lock, but only the matching configuration can use
+    // the catalog currently stored under it.
+    return data.profile === profile ? data : { leaseUntil: data.leaseUntil }
+  } catch {
+    return {}
+  }
+}
+
+function writeModelDiscovery(file, profile, data) {
+  const temp = `${file}.${randomUUID()}.tmp`
+  try {
+    fs.writeFileSync(temp, JSON.stringify({ version: 1, profile, ...data }), { mode: 0o600 })
+    fs.renameSync(temp, file)
+  } finally {
+    fs.rmSync(temp, { force: true })
+  }
+}
+
+async function discoverModels(agy, candidates, previous = []) {
+  const earlier = new Map(previous.map(entry => [entry.name, entry.models]))
+  const discoverAccount = async account => {
+    const catalog = agy ? await loadModelCatalog(agy, true, account) : buildModelCatalog(FALLBACK_MODELS)
+    if (catalog.unsupportedProfile) return null
+    const prior = earlier.get(account.name)
+    if (catalog.fallback && prior) return { name: account.name, models: prior }
+    // Only a successful ACP answer can narrow the CLI catalog. An empty or late
+    // probe must not make existing models disappear from a Magpie route.
+    let timer
+    const offered = agy ? await Promise.race([
+      probeOfferedModels(agy, account),
+      new Promise(resolve => { timer = setTimeout(() => resolve(null), PROBE_WAIT_MS) }),
+    ]).finally(() => clearTimeout(timer)) : null
+    const offeredIds = new Set((offered || []).map(item => item.id))
+    const available = offeredIds.size ? catalog.models.filter(item => {
+      const route = catalog.routes.get(item.id)
+      return offeredIds.has(item.id) || route && [...route.byEffort.values()].some(id => offeredIds.has(id))
+    }) : [...catalog.models]
+    const covered = new Set(available.flatMap(item => [item.id, ...(catalog.routes.get(item.id)?.byEffort.values() || [])]))
+    for (const item of (offeredIds.size ? offered : prior || [])) {
+      if (!covered.has(item.id)) {
+        available.push({ ...item, name: item.name || item.id })
+        covered.add(item.id)
+      }
+    }
+    return { name: account.name, models: available }
+  }
+  // The model command also verifies that agy accepts the named profile.
+  const named = (await Promise.all(candidates.map(discoverAccount))).filter(Boolean)
+  return named.length ? named : [await discoverAccount(DEFAULT_ACCOUNT)]
+}
+
+async function discoveredModels(agy, distro, candidates, refresh) {
+  if (!agy) return discoverModels(agy, candidates)
+  const scope = digest(JSON.stringify([agy, distro, distro ? null : accountsRootDir()]))
+  const stat = distro ? null : fs.statSync(agy, { throwIfNoEntry: false })
+  const profile = digest(JSON.stringify([stat?.size, stat?.mtimeMs, candidates.map(account => account.key).sort()]))
+  const file = path.join(path.dirname(sessionStateFile()), `model-catalog-${scope}.json`)
+  const requestedAt = Date.now()
+  const lease = randomUUID()
+  // Background relists reuse the last catalog for the same CLI and accounts.
+  const useCached = data => data.entries && (!refresh || data.at > requestedAt)
+  while (Date.now() - requestedAt < MODEL_DISCOVERY_LEASE_MS) {
+    const saved = readModelDiscovery(file, profile)
+    const now = Date.now()
+    if (useCached(saved)) return saved.entries
+    if (saved.leaseUntil > now) {
+      await new Promise(resolve => setTimeout(resolve, 100))
+      continue
+    }
+    let claim
+    try {
+      // Hold the existing state lock only for the atomic claim or write, never
+      // while waiting for the CLI. The lease survives a retiring Bun host.
+      claim = withStateLock(file, () => {
+        const latest = readModelDiscovery(file, profile)
+        const now = Date.now()
+        if (useCached(latest)) return { entries: latest.entries }
+        if (latest.leaseUntil > now) return { pending: true }
+        writeModelDiscovery(file, profile, { ...latest, lease, leaseUntil: now + MODEL_DISCOVERY_LEASE_MS })
+        return { previous: latest.entries }
+      })
+    } catch {
+      // An unwritable state directory should not prevent model discovery.
+      return discoverModels(agy, candidates, saved.entries)
+    }
+    if (claim?.entries) return claim.entries
+    if (!claim || claim.pending) {
+      await new Promise(resolve => setTimeout(resolve, 100))
+      continue
+    }
+    let entries = claim.previous
+    try {
+      entries = await discoverModels(agy, candidates, entries)
+      return entries
+    } catch (error) {
+      if (!entries) throw error
+      return entries
+    } finally {
+      try {
+        withStateLock(file, () => {
+          if (readModelDiscovery(file, profile).lease !== lease) return
+          writeModelDiscovery(file, profile, { entries, at: Date.now() })
+        })
+      } catch {}
+    }
+  }
+  const saved = readModelDiscovery(file, profile)
+  if (saved.entries) return saved.entries
+  throw new Error("Timed out waiting for agy model discovery")
 }
 
 function normalizeEffort(value) {
@@ -2389,7 +2500,7 @@ function withStateLock(file, fn) {
         fs.writeFileSync(fd, JSON.stringify({ pid: process.pid }))
         break
       } catch (error) {
-        if (error?.code !== "EEXIST") break
+        if (error?.code !== "EEXIST") throw error
         try {
           if (Date.now() - fs.statSync(lock).mtimeMs > 5_000) {
             const owner = JSON.parse(fs.readFileSync(lock, "utf8"))
@@ -5588,36 +5699,21 @@ export const AntigravityBridgePlugin = async () => {
     provider: {
       id: PROVIDER_ID,
       npm: NPM_ANTHROPIC,
-      models: async () => {
+      models: async (_provider, { refresh = false } = {}) => {
         const agy = findAgy()
         if (cachedAgyError) throw new Error(cachedAgyError)
-        // Refreshing the model catalog also re-discovers named accounts.
-        const accounts = agy ? await getAccounts(agy, { refresh: true }) : [DEFAULT_ACCOUNT]
+        const distro = wslDistro()
+        const candidates = agy && !distro ? listAccounts(process.env, { refresh: true }).slice(1) : []
+        const entries = await discoveredModels(agy, distro, candidates, refresh === true)
+        if (agy) {
+          // Route a listed account by its configured directory even on a new host.
+          const names = new Set(entries.map(entry => entry.name))
+          const named = candidates.filter(account => names.has(account.name))
+          accountsCache = named.length ? named : [DEFAULT_ACCOUNT]
+        }
         const out = {}
-        await Promise.all(accounts.map(async account => {
-          const catalog = agy ? await loadModelCatalog(agy, true, account) : buildModelCatalog(FALLBACK_MODELS)
-          // The ACP session tells which models the account is offered, but it
-          // is the only thing that does: `agy models` lists all of them for
-          // the account already. An empty or late answer is no evidence that
-          // a model is gone — agy 1.5.6's session/new lists modes only and
-          // never a model, so the probe answers nothing at all — and reading
-          // it as "gone" made the host delist every Claude model an hour
-          // later, over and over. So a catalog the probe cannot narrow is
-          // taken whole; only a probe that answers narrows it.
-          // The wait is a start-up's: a probe spawns agy and finishes its ACP
-          // handshake, which took 4s against a real account. 500ms only ever
-          // timed it out, and the catalog is listed at the same time, so a
-          // probe still running when the listing is done is given up on.
-          const offered = agy ? await Promise.race([
-            probeOfferedModels(agy, account),
-            new Promise(resolve => setTimeout(() => resolve(null), PROBE_WAIT_MS)),
-          ]) : null
-          const offeredIds = new Set((offered || []).map(item => item.id))
-          const narrowed = !!offered && offeredIds.size > 0
-          const available = narrowed ? catalog.models.filter(item => offeredIds.has(item.id) || catalog.routes.get(item.id)?.byEffort && [...catalog.routes.get(item.id).byEffort.values()].some(id => offeredIds.has(id))) : [...catalog.models]
-          const covered = new Set(available.flatMap(item => [item.id, ...[...(catalog.routes.get(item.id)?.byEffort?.values() || [])]]))
-          for (const item of offered || []) if (!covered.has(item.id)) available.push({ id: item.id, name: item.name || item.id })
-          for (const model of available) {
+        for (const account of entries) {
+          for (const model of account.models) {
             // Named accounts expose the same catalog under "<account>/<model>".
             const id = account.name ? `${account.name}/${model.id}` : model.id
             const name = account.name ? `[${account.name}] ${model.name}` : model.name
@@ -5638,7 +5734,7 @@ export const AntigravityBridgePlugin = async () => {
               } : {}),
             }
           }
-        }))
+        }
         return out
       },
     },
